@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: android
+  cancel-in-progress: true
+
 env:
   VERSAO: "1.5.5"
   SERVIDOR: remoto.rodrigo.org
