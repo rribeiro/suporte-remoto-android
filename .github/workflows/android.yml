@@ -1,0 +1,210 @@
+# Compila o RustDesk oficial para Android com o servidor já gravado no código.
+# Os passos seguem .github/workflows/{bridge,flutter-build}.yml da mesma versão do
+# RustDesk: ao trocar VERSAO, conferir lá as versões das ferramentas abaixo.
+name: Android
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/android.yml]
+
+permissions:
+  contents: read
+
+env:
+  VERSAO: "1.5.5"
+  SERVIDOR: remoto.rodrigo.org
+  CHAVE: dMOeMduhn42rxi2eNSPaQXWu8SCbctBgx9KGXV1fQHg=
+  RUST_VERSION: "1.75"
+
+jobs:
+  ponte:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ env.VERSAO }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Dependências
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ca-certificates clang cmake curl gcc git g++ libclang-dev \
+            libgtk-3-dev llvm-dev nasm ninja-build pkg-config wget
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-unknown-linux-gnu
+          components: rustfmt
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: stable
+          flutter-version: "3.22.3"
+
+      - name: Gerar a ponte entre Flutter e Rust
+        run: |
+          cargo install cargo-expand --version 1.0.95 --locked
+          cargo install flutter_rust_bridge_codegen --version 1.80.1 --features uuid --locked
+          sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+          git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
+          (cd flutter && flutter pub get --enforce-lockfile)
+          ~/.cargo/bin/flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs \
+            --dart-output ./flutter/lib/generated_bridge.dart \
+            --c-output ./flutter/macos/Runner/bridge_generated.h
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ponte
+          path: |
+            ./src/bridge_generated.rs
+            ./src/bridge_generated.io.rs
+            ./flutter/lib/generated_bridge.dart
+            ./flutter/lib/generated_bridge.freezed.dart
+
+  apk:
+    needs: ponte
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        with:
+          tool-cache: false
+          android: false
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: false
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ env.VERSAO }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Gravar o servidor e a chave (única mudança no código)
+        run: |
+          f=libs/hbb_common/src/config.rs
+          sed -i \
+            -e "s|^pub const RENDEZVOUS_SERVERS: .*|pub const RENDEZVOUS_SERVERS: \&[\&str] = \&[\"$SERVIDOR\"];|" \
+            -e "s|^pub const RS_PUB_KEY: .*|pub const RS_PUB_KEY: \&str = \"$CHAVE\";|" "$f"
+          grep -qxF "pub const RENDEZVOUS_SERVERS: &[&str] = &[\"$SERVIDOR\"];" "$f"
+          grep -qxF "pub const RS_PUB_KEY: &str = \"$CHAVE\";" "$f"
+
+      - name: Guardar o código-fonte usado (exigência da licença AGPL)
+        run: tar --exclude=.git -czf "$RUNNER_TEMP/codigo-fonte.tar.gz" .
+
+      - name: Dependências
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake curl gcc-multilib git g++ g++-multilib \
+            libayatana-appindicator3-dev libasound2-dev libc6-dev libclang-dev libunwind-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgtk-3-dev libpulse-dev \
+            libva-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxdo-dev \
+            libxfixes-dev llvm-dev nasm ninja-build openjdk-17-jdk-headless pkg-config tree wget
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: stable
+          flutter-version: "3.24.5"
+
+      - name: Preparar o Flutter
+        run: |
+          cd "$(dirname "$(dirname "$(which flutter)")")"
+          git apply "$GITHUB_WORKSPACE/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          cd "$GITHUB_WORKSPACE/flutter" && flutter pub get --enforce-lockfile
+
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
+        id: ndk
+        with:
+          ndk-version: r28c
+          add-to-path: true
+
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: /opt/artifacts/vcpkg
+          vcpkgGitCommitId: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+          doNotCache: true
+
+      - name: Bibliotecas de vídeo e áudio
+        env:
+          VCPKG_BINARY_SOURCES: clear
+        run: ./flutter/build_android_deps.sh arm64-v8a
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ponte
+          path: ./
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-linux-android
+          components: rustfmt
+
+      - name: Compilar
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
+          JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+        run: |
+          export PATH="$JAVA_HOME/bin:$PATH"
+          cargo install cargo-ndk --version 3.1.2 --locked
+          ./flutter/ndk_arm64.sh
+          libs=flutter/android/app/src/main/jniLibs/arm64-v8a
+          mkdir -p "$libs"
+          cp target/aarch64-linux-android/release/liblibrustdesk.so "$libs/librustdesk.so"
+          cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$libs/"
+          sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" flutter/android/gradle.properties
+          # Assinatura provisória; a definitiva é feita no trabalho "assinar".
+          sed -i "s/signingConfigs.release/signingConfigs.debug/g" flutter/android/app/build.gradle
+          cd flutter
+          flutter build apk --release --target-platform android-arm64 --split-per-abi
+          mv build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "$RUNNER_TEMP/provisorio.apk"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: apk
+          path: |
+            ${{ runner.temp }}/provisorio.apk
+            ${{ runner.temp }}/codigo-fonte.tar.gz
+
+  # Separado para poder ser repetido sem compilar tudo de novo.
+  assinar:
+    needs: apk
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: apk
+
+      - name: Assinar com a chave definitiva
+        env:
+          ANDROID_CHAVE: ${{ secrets.ANDROID_CHAVE }}
+          ANDROID_SENHA: ${{ secrets.ANDROID_SENHA }}
+        run: |
+          [ -n "$ANDROID_CHAVE" ] && [ -n "$ANDROID_SENHA" ] || { echo "::error::Faltam os segredos ANDROID_CHAVE e ANDROID_SENHA"; exit 1; }
+          printf %s "$ANDROID_CHAVE" | base64 -d > "$RUNNER_TEMP/chave.p12"
+          ferramentas=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          "$ferramentas/zipalign" -p -f 4 provisorio.apk alinhado.apk
+          "$ferramentas/apksigner" sign --ks "$RUNNER_TEMP/chave.p12" --ks-type PKCS12 \
+            --ks-pass env:ANDROID_SENHA --out Suporte-Remoto.apk alinhado.apk
+          "$ferramentas/apksigner" verify --print-certs Suporte-Remoto.apk
+          sha256sum Suporte-Remoto.apk
+
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$VERSAO" >/dev/null 2>&1 || gh release create "$VERSAO" --target "$GITHUB_SHA" \
+            --title "RustDesk $VERSAO para Android" \
+            --notes "RustDesk $VERSAO com o servidor $SERVIDOR gravado. O código-fonte usado está em codigo-fonte.tar.gz."
+          gh release upload "$VERSAO" Suporte-Remoto.apk codigo-fonte.tar.gz --clobber
