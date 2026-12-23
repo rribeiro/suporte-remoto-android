@@ -208,7 +208,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release view "$VERSAO" >/dev/null 2>&1 || gh release create "$VERSAO" --target "$GITHUB_SHA" \
+          gh release view "$VERSAO" >/dev/null 2>&1 || gh release create "$VERSAO" \
             --title "RustDesk $VERSAO para Android" \
             --notes "RustDesk $VERSAO com o servidor $SERVIDOR gravado. O código-fonte usado está em codigo-fonte.tar.gz."
           gh release upload "$VERSAO" Suporte-Remoto.apk codigo-fonte.tar.gz --clobber
